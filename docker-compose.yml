@@ -1,0 +1,144 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: bd_ml_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-bd_ml}
+      POSTGRES_USER: ${POSTGRES_USER:-bd_ml_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bd_ml_password}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/ddl/task1ddl.sql:/docker-entrypoint-initdb.d/01_task1ddl.sql:ro
+      - ./sql/ddl/task2ddl.sql:/docker-entrypoint-initdb.d/02_task2ddl.sql:ro
+      - ./sql/ddl/task3ddl.sql:/docker-entrypoint-initdb.d/03_task3ddl.sql:ro
+      - ./sql/ddl/task4ddl.sql:/docker-entrypoint-initdb.d/04_task4ddl.sql:ro
+      - ./sql/inserts/task1.sql:/docker-entrypoint-initdb.d/11_task1.sql:ro
+      - ./sql/inserts/task2.sql:/docker-entrypoint-initdb.d/12_task2.sql:ro
+      - ./sql/inserts/task3.sql:/docker-entrypoint-initdb.d/13_task3.sql:ro
+      - ./sql/inserts/task4.sql:/docker-entrypoint-initdb.d/14_task4.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bd_ml_user} -d ${POSTGRES_DB:-bd_ml}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - bd_ml_network
+
+  minio:
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    container_name: bd_ml_minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - bd_ml_network
+
+  minio-init:
+    image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+    container_name: bd_ml_minio_init
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-minioadmin} ${MINIO_ROOT_PASSWORD:-minioadmin}; do
+        echo 'Waiting for MinIO...';
+        sleep 3;
+      done;
+      mc mb --ignore-existing local/${MINIO_BUCKET:-bd-ml-data};
+      mc anonymous set none local/${MINIO_BUCKET:-bd-ml-data};
+      "
+    networks:
+      - bd_ml_network
+
+  jupyter:
+    build:
+      context: .
+      dockerfile: docker/jupyter/Dockerfile
+    container_name: bd_ml_jupyter
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    environment:
+      JUPYTER_TOKEN: ${JUPYTER_TOKEN:-bd-ml}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-bd_ml}
+      POSTGRES_USER: ${POSTGRES_USER:-bd_ml_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bd_ml_password}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-bd-ml-data}
+      PYTHONPATH: /workspace/src
+    ports:
+      - "8888:8888"
+    volumes:
+      - ./:/workspace
+    command: >
+      jupyter notebook
+      --ip=0.0.0.0
+      --port=8888
+      --no-browser
+      --allow-root
+      --IdentityProvider.token=${JUPYTER_TOKEN:-bd-ml}
+      --ServerApp.root_dir=/workspace
+    networks:
+      - bd_ml_network
+
+  superset:
+    build:
+      context: .
+      dockerfile: docker/superset/Dockerfile
+    container_name: bd_ml_superset
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-change-me-in-local-env}
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      SUPERSET_ADMIN_USERNAME: ${SUPERSET_ADMIN_USERNAME:-admin}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:-admin}
+      SUPERSET_ADMIN_EMAIL: ${SUPERSET_ADMIN_EMAIL:-admin@example.com}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-bd_ml}
+      POSTGRES_USER: ${POSTGRES_USER:-bd_ml_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bd_ml_password}
+    ports:
+      - "8088:8088"
+    volumes:
+      - superset_home:/app/superset_home
+      - ./docker/superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+      - ./docker/superset/setup_assets.py:/app/pythonpath/setup_assets.py:ro
+    command: >
+      /bin/sh -c "
+      superset db upgrade &&
+      (superset fab create-admin --username ${SUPERSET_ADMIN_USERNAME:-admin} --firstname Superset --lastname Admin --email ${SUPERSET_ADMIN_EMAIL:-admin@example.com} --password ${SUPERSET_ADMIN_PASSWORD:-admin} || true) &&
+      superset init &&
+      superset run -h 0.0.0.0 -p 8088
+      "
+    networks:
+      - bd_ml_network
+
+volumes:
+  postgres_data:
+  minio_data:
+  superset_home:
+
+networks:
+  bd_ml_network:
+    driver: bridge
